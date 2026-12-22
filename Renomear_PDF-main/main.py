@@ -8,6 +8,9 @@ from tkinter import filedialog, messagebox, ttk
 import pdfplumber
 from openpyxl import load_workbook
 
+# Versão do programa: atualize a cada nova entrega do executável
+VERSAO = "2.0.0"
+
 
 def limpar_nome_arquivo(nome: str) -> str:
     """
@@ -555,9 +558,9 @@ def caminho_sem_sobrescrever(caminho: str) -> str:
 class AppRenomeadorPDF:
     def __init__(self, root):
         self.root = root
-        self.root.title("Renomeador de PDFs por Documento e Nome")
-        self.root.geometry("780x620")
-        self.root.minsize(720, 560)
+        self.root.title(f"Renomeador de PDFs por Documento e Nome - v{VERSAO}")
+        self.root.geometry("780x760")
+        self.root.minsize(720, 680)
 
         # Variáveis ligadas aos campos da interface
         self.input_folder = tk.StringVar()
@@ -571,6 +574,12 @@ class AppRenomeadorPDF:
         self.atualizar_modo()
 
     def criar_interface(self):
+        # Barra de status no rodapé (criada antes do frame principal para
+        # continuar visível mesmo com a janela pequena)
+        barra_status = ttk.Frame(self.root, relief="sunken", padding=(10, 2))
+        barra_status.pack(side="bottom", fill="x")
+        ttk.Label(barra_status, text=f"Versão {VERSAO}").pack(side="right")
+
         # Frame principal
         frame = ttk.Frame(self.root, padding=15)
         frame.pack(fill="both", expand=True)
@@ -666,7 +675,9 @@ class AppRenomeadorPDF:
         log_frame = ttk.LabelFrame(frame, text="Log de processamento", padding=10)
         log_frame.pack(fill="both", expand=True)
 
-        self.log_text = tk.Text(log_frame, height=15, wrap="word")
+        # Altura pequena de propósito: o log cresce com a janela (expand=True)
+        # e não é espremido quando falta espaço
+        self.log_text = tk.Text(log_frame, height=6, wrap="word")
         self.log_text.pack(side="left", fill="both", expand=True)
 
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
