@@ -8,6 +8,9 @@ from tkinter import filedialog, messagebox, ttk
 import pdfplumber
 from openpyxl import load_workbook
 
+# Versão do programa: atualize a cada nova entrega do executável
+VERSAO = "2.0.0"
+
 
 def limpar_nome_arquivo(nome: str) -> str:
     """
@@ -315,22 +318,268 @@ def montar_nome_arquivo(documento: str, nome: str, uen: str = "") -> str:
     return limpar_nome_arquivo(nome_final)
 
 
+# ---------------------------------------------------------------------------
+# Holerites de 13º salário
+#
+# O PDF baixado do sistema traz os contracheques de todos os colaboradores de
+# uma regional, dois por página (metade de cima e metade de baixo). Cada
+# contracheque vira um PDF próprio chamado:
+#   Holerite [parcela] parcela 13º.[CPF]([ANO]-[MÊS]).PDF
+# O contracheque não traz CPF, então ele vem de uma planilha Matrícula -> CPF.
+# A parcela sai do mês do contracheque: 11 = 1ª parcela, 12 = 2ª parcela.
+# ---------------------------------------------------------------------------
+
+PARCELA_POR_MES = {11: 1, 12: 2}
+PASTA_SEM_CPF = "SEM_CPF"
+
+
+def _importar_pymupdf():
+    """
+    Importa o PyMuPDF só quando o modo 13º é usado, para o modo antigo
+    continuar funcionando mesmo sem essa dependência instalada.
+    """
+    try:
+        import pymupdf
+    except ImportError:
+        try:
+            import fitz as pymupdf
+        except ImportError:
+            raise RuntimeError(
+                "O modo 13º precisa da biblioteca PyMuPDF. "
+                "Instale com: pip install pymupdf"
+            )
+    return pymupdf
+
+
+def normalizar_matricula(valor) -> str:
+    """
+    Deixa a matrícula só com dígitos e sem zeros à esquerda,
+    para '029405', 29405 e 29405.0 virarem a mesma chave.
+    """
+    if valor is None:
+        return ""
+    if isinstance(valor, float) and valor.is_integer():
+        valor = int(valor)
+    return normalizar_documento(valor).lstrip("0")
+
+
+def normalizar_cpf(valor) -> str:
+    """
+    Deixa o CPF só com dígitos. Se a planilha guardou o CPF como número,
+    os zeros à esquerda se perdem; aqui eles são repostos.
+    """
+    if isinstance(valor, float) and valor.is_integer():
+        valor = int(valor)
+    cpf = normalizar_documento(valor)
+    if 0 < len(cpf) < 11:
+        cpf = cpf.zfill(11)
+    return cpf
+
+
+def carregar_cpfs_por_matricula(caminho_excel: str) -> dict:
+    """
+    Lê a planilha e cria um mapa: matrícula -> CPF (só dígitos).
+
+    As colunas são achadas pelo cabeçalho da linha 1: a que contém
+    'MATR', 'CADASTRO' ou 'CHAPA' é a matrícula, a que contém 'CPF' é o CPF.
+    Sem cabeçalho reconhecível, usa Coluna A = Matrícula e Coluna B = CPF.
+    """
+    wb = load_workbook(caminho_excel, data_only=True, read_only=True)
+    ws = wb.active
+    linhas = ws.iter_rows(values_only=True)
+
+    cabecalho = next(linhas, None) or ()
+    col_matricula, col_cpf = None, None
+    for idx, titulo in enumerate(cabecalho):
+        titulo = str(titulo or "").upper()
+        if col_matricula is None and any(t in titulo for t in ("MATR", "CADASTRO", "CHAPA")):
+            col_matricula = idx
+        elif col_cpf is None and "CPF" in titulo:
+            col_cpf = idx
+
+    if col_matricula is None or col_cpf is None:
+        col_matricula, col_cpf = 0, 1
+        # Sem cabeçalho reconhecível, a linha 1 pode já ser um dado
+        linhas_dados = [cabecalho, *linhas]
+    else:
+        linhas_dados = linhas
+
+    mapa = {}
+    for linha in linhas_dados:
+        if not linha or len(linha) <= max(col_matricula, col_cpf):
+            continue
+        matricula = normalizar_matricula(linha[col_matricula])
+        cpf = normalizar_cpf(linha[col_cpf])
+        if matricula and len(cpf) == 11:
+            mapa[matricula] = cpf
+
+    wb.close()
+    return mapa
+
+
+def _ler_mes_ano(pagina, regiao):
+    """
+    Lê o MÊS/ANO do cabeçalho do contracheque (ex.: '11' + '/2026').
+    O rótulo 'MÊS/ANO' fica embaralhado com o valor no texto corrido,
+    então só os trechos em fonte maior, no canto direito do cabeçalho, contam.
+    """
+    cabecalho = (regiao.x0 + regiao.width * 0.6, regiao.y0, regiao.x1, regiao.y0 + 35)
+    trechos = []
+    for bloco in pagina.get_text("dict", clip=cabecalho)["blocks"]:
+        for linha in bloco.get("lines", []):
+            for span in linha["spans"]:
+                if span["size"] >= 7 and span["text"].strip():
+                    trechos.append((span["bbox"][0], span["text"].strip()))
+    texto = "".join(t for _, t in sorted(trechos))
+    match = re.search(r"(\d{1,2})/(\d{4})", texto)
+    if not match:
+        return None, None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _ler_cadastro_e_nome(pagina, regiao):
+    """
+    Lê a linha logo abaixo de 'CADASTRO NOME':
+    '29405 ADEMIR DE FREITAS 01/11/2023 LEITURISTA ...'
+    """
+    palavras = pagina.get_text("words", clip=regiao)
+    rotulo = next((p for p in palavras if p[4].upper() == "CADASTRO"), None)
+    if rotulo is None:
+        return None, None
+
+    # A linha de valores é a primeira linha de palavras abaixo do rótulo
+    abaixo = [p for p in palavras if p[1] > rotulo[1] + 1]
+    if not abaixo:
+        return None, None
+    topo_valores = min(p[1] for p in abaixo)
+    valores = [p for p in abaixo if abs(p[1] - topo_valores) < 2]
+    linha = " ".join(p[4] for p in sorted(valores, key=lambda p: p[0]))
+
+    match = re.match(r"\s*(\d+)\s+(.+?)\s+\d{2}/\d{2}/\d{4}", linha)
+    if not match:
+        return None, None
+    return match.group(1), re.sub(r"\s+", " ", match.group(2)).strip()
+
+
+def localizar_holerites_13(doc):
+    """
+    Percorre o PDF e devolve um item por contracheque, com página,
+    região na página, matrícula, nome, mês e ano.
+    Cada contracheque começa no título 'Demonstrativo de Pagamento'.
+    """
+    pymupdf = _importar_pymupdf()
+    holerites = []
+
+    for numero_pagina, pagina in enumerate(doc):
+        area = pagina.rect
+        titulos = sorted(
+            pagina.search_for("Demonstrativo de Pagamento"),
+            key=lambda r: r.y0,
+        )
+        inicios = [max(area.y0, t.y0 - 10) for t in titulos]
+
+        for i, inicio in enumerate(inicios):
+            if i + 1 < len(inicios):
+                fim = inicios[i + 1]
+            else:
+                # Último da página: ocupa no máximo meia página, para não
+                # levar junto a metade vazia da última folha
+                fim = min(area.y1, inicio + area.height / 2)
+
+            regiao = pymupdf.Rect(area.x0, inicio, area.x1, fim)
+            matricula, nome = _ler_cadastro_e_nome(pagina, regiao)
+            mes, ano = _ler_mes_ano(pagina, regiao)
+            holerites.append({
+                "pagina": numero_pagina,
+                "regiao": regiao,
+                "matricula": matricula,
+                "nome": nome,
+                "mes": mes,
+                "ano": ano,
+            })
+
+    return holerites
+
+
+def salvar_holerite_recortado(doc, holerite: dict, caminho_saida: str):
+    """
+    Grava um contracheque sozinho num PDF novo.
+
+    O conteúdo fora da região (o contracheque do outro colaborador) é
+    apagado de fato, não só escondido, para que ninguém consiga copiar
+    ou extrair dados de outra pessoa. Depois a página é recortada.
+    """
+    pymupdf = _importar_pymupdf()
+    regiao = holerite["regiao"]
+
+    novo = pymupdf.open()
+    try:
+        novo.insert_pdf(doc, from_page=holerite["pagina"], to_page=holerite["pagina"])
+        pagina = novo[0]
+        area = pagina.rect
+
+        for faixa in (
+            pymupdf.Rect(area.x0, area.y0, area.x1, regiao.y0),
+            pymupdf.Rect(area.x0, regiao.y1, area.x1, area.y1),
+        ):
+            if faixa.height > 0:
+                pagina.add_redact_annot(faixa)
+
+        opcoes = {"images": pymupdf.PDF_REDACT_IMAGE_REMOVE}
+        if hasattr(pymupdf, "PDF_REDACT_LINE_ART_REMOVE_IF_COVERED"):
+            opcoes["graphics"] = pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED
+        pagina.apply_redactions(**opcoes)
+
+        pagina.set_cropbox(regiao)
+        novo.save(caminho_saida, garbage=4, deflate=True, clean=True)
+    finally:
+        novo.close()
+
+
+def montar_nome_holerite_13(parcela: int, cpf: str, ano: int, mes: int) -> str:
+    """
+    Holerite 1 parcela 13º.12345678900(2026-11).PDF
+    """
+    return f"Holerite {parcela} parcela 13º.{cpf}({ano}-{mes:02d}).PDF"
+
+
+def caminho_sem_sobrescrever(caminho: str) -> str:
+    """
+    Se o arquivo já existe, acrescenta ' (1)', ' (2)'... antes da extensão.
+    """
+    base, ext = os.path.splitext(caminho)
+    contador = 1
+    while os.path.exists(caminho):
+        caminho = f"{base} ({contador}){ext}"
+        contador += 1
+    return caminho
+
+
 class AppRenomeadorPDF:
     def __init__(self, root):
         self.root = root
-        self.root.title("Renomeador de PDFs por Documento e Nome")
-        self.root.geometry("780x540")
-        self.root.minsize(720, 480)
+        self.root.title(f"Renomeador de PDFs por Documento e Nome - v{VERSAO}")
+        self.root.geometry("780x760")
+        self.root.minsize(720, 680)
 
         # Variáveis ligadas aos campos da interface
         self.input_folder = tk.StringVar()
         self.output_folder = tk.StringVar()
         self.excel_file = tk.StringVar()
         self.prefixo = tk.StringVar(value="")
+        # "renomear" = fluxo original; "13" = separar holerites de 13º
+        self.modo = tk.StringVar(value="renomear")
 
         self.criar_interface()
+        self.atualizar_modo()
 
     def criar_interface(self):
+        # Barra de status no rodapé (criada antes do frame principal para
+        # continuar visível mesmo com a janela pequena)
+        barra_status = ttk.Frame(self.root, relief="sunken", padding=(10, 2))
+        barra_status.pack(side="bottom", fill="x")
+        ttk.Label(barra_status, text=f"Versão {VERSAO}").pack(side="right")
+
         # Frame principal
         frame = ttk.Frame(self.root, padding=15)
         frame.pack(fill="both", expand=True)
@@ -343,19 +592,28 @@ class AppRenomeadorPDF:
         )
         titulo.pack(anchor="w", pady=(0, 10))
 
-        # Texto explicativo
-        subtitulo = ttk.Label(
-            frame,
-            text=(
-                "Selecione a pasta de origem e a pasta de destino. "
-                "O sistema tenta extrair CPF/CNPJ e Nome/Razão Social do PDF. "
-                "Se não conseguir, tenta usar o próprio nome do arquivo. "
-                "A UEN será buscada no Excel, se informado."
-            ),
-            wraplength=730,
-            justify="left"
-        )
-        subtitulo.pack(anchor="w", pady=(0, 15))
+        # Escolha do tipo de processamento
+        modo_frame = ttk.LabelFrame(frame, text="Tipo de processamento", padding=10)
+        modo_frame.pack(fill="x", pady=(0, 10))
+
+        ttk.Radiobutton(
+            modo_frame,
+            text="Renomear PDFs (CPF/CNPJ - Nome)",
+            variable=self.modo,
+            value="renomear",
+            command=self.atualizar_modo,
+        ).pack(side="left", padx=(0, 20))
+        ttk.Radiobutton(
+            modo_frame,
+            text="Separar holerites de 13º salário",
+            variable=self.modo,
+            value="13",
+            command=self.atualizar_modo,
+        ).pack(side="left")
+
+        # Texto explicativo (muda conforme o tipo escolhido)
+        self.subtitulo = ttk.Label(frame, wraplength=730, justify="left")
+        self.subtitulo.pack(anchor="w", pady=(0, 15))
 
         # Campo da pasta de origem
         origem_frame = ttk.LabelFrame(frame, text="Pasta de origem", padding=10)
@@ -375,21 +633,22 @@ class AppRenomeadorPDF:
         )
         ttk.Button(destino_frame, text="Selecionar", command=self.selecionar_destino).pack(side="left")
 
-        # Campo do Excel opcional
-        excel_frame = ttk.LabelFrame(frame, text="Arquivo Excel (opcional para UEN)", padding=10)
-        excel_frame.pack(fill="x", pady=5)
+        # Campo do Excel (UEN no modo original, Matrícula -> CPF no modo 13º)
+        self.excel_frame = ttk.LabelFrame(frame, padding=10)
+        self.excel_frame.pack(fill="x", pady=5)
 
-        ttk.Entry(excel_frame, textvariable=self.excel_file).pack(
+        ttk.Entry(self.excel_frame, textvariable=self.excel_file).pack(
             side="left", fill="x", expand=True, padx=(0, 10)
         )
-        ttk.Button(excel_frame, text="Selecionar", command=self.selecionar_xlsx).pack(side="left")
+        ttk.Button(self.excel_frame, text="Selecionar", command=self.selecionar_xlsx).pack(side="left")
 
-        # Campo para prefixo opcional
+        # Campo para prefixo opcional (só no modo original)
         prefixo_frame = ttk.LabelFrame(frame, text="Opções", padding=10)
         prefixo_frame.pack(fill="x", pady=5)
 
         ttk.Label(prefixo_frame, text="Prefixo opcional no nome do arquivo:").pack(side="left", padx=(0, 10))
-        ttk.Entry(prefixo_frame, textvariable=self.prefixo, width=30).pack(side="left")
+        self.prefixo_entry = ttk.Entry(prefixo_frame, textvariable=self.prefixo, width=30)
+        self.prefixo_entry.pack(side="left")
 
         # Botões de ação
         botoes = ttk.Frame(frame)
@@ -416,12 +675,38 @@ class AppRenomeadorPDF:
         log_frame = ttk.LabelFrame(frame, text="Log de processamento", padding=10)
         log_frame.pack(fill="both", expand=True)
 
-        self.log_text = tk.Text(log_frame, height=15, wrap="word")
+        # Altura pequena de propósito: o log cresce com a janela (expand=True)
+        # e não é espremido quando falta espaço
+        self.log_text = tk.Text(log_frame, height=6, wrap="word")
         self.log_text.pack(side="left", fill="both", expand=True)
 
         scrollbar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log_text.yview)
         scrollbar.pack(side="right", fill="y")
         self.log_text.configure(yscrollcommand=scrollbar.set)
+
+    def atualizar_modo(self):
+        # Ajusta textos e campos conforme o tipo de processamento escolhido
+        if self.modo.get() == "13":
+            self.subtitulo.config(text=(
+                "Selecione a pasta com os PDFs de 13º baixados do sistema (um por regional) "
+                "e a pasta de destino. Cada contracheque vira um PDF próprio, só com os dados "
+                "daquele colaborador, chamado 'Holerite 1 parcela 13º.CPF(ANO-MÊS).PDF'. "
+                "A parcela sai do mês do contracheque (11 = 1ª, 12 = 2ª). "
+                "O CPF é buscado pela matrícula (CADASTRO) na planilha, que é obrigatória."
+            ))
+            self.excel_frame.config(
+                text="Planilha Matrícula → CPF (obrigatória; colunas MATRÍCULA e CPF, ou A e B)"
+            )
+            self.prefixo_entry.config(state="disabled")
+        else:
+            self.subtitulo.config(text=(
+                "Selecione a pasta de origem e a pasta de destino. "
+                "O sistema tenta extrair CPF/CNPJ e Nome/Razão Social do PDF. "
+                "Se não conseguir, tenta usar o próprio nome do arquivo. "
+                "A UEN será buscada no Excel, se informado."
+            ))
+            self.excel_frame.config(text="Arquivo Excel (opcional para UEN)")
+            self.prefixo_entry.config(state="normal")
 
     def selecionar_origem(self):
         # Abre seletor de diretório para pasta de origem
@@ -477,6 +762,16 @@ class AppRenomeadorPDF:
             messagebox.showerror("Erro", "A pasta de destino é inválida.")
             return
 
+        modo_13 = self.modo.get() == "13"
+
+        if modo_13 and not caminho_excel:
+            messagebox.showwarning(
+                "Atenção",
+                "Selecione a planilha Matrícula → CPF. "
+                "O contracheque de 13º não traz o CPF."
+            )
+            return
+
         if caminho_excel and not os.path.isfile(caminho_excel):
             messagebox.showerror("Erro", "O arquivo Excel informado é inválido.")
             return
@@ -487,7 +782,8 @@ class AppRenomeadorPDF:
         self.limpar_log()
 
         # Executa o processamento em uma thread separada para não travar a interface
-        thread = threading.Thread(target=self.processar_pdfs, daemon=True)
+        alvo = self.processar_holerites_13 if modo_13 else self.processar_pdfs
+        thread = threading.Thread(target=alvo, daemon=True)
         thread.start()
 
     def processar_pdfs(self):
@@ -587,6 +883,144 @@ class AppRenomeadorPDF:
             f"Erros: {erros}\n"
             f"Total: {total}"
         )
+
+
+    def processar_holerites_13(self):
+        # Lê os parâmetros atuais da interface
+        origem = self.input_folder.get().strip()
+        destino = self.output_folder.get().strip()
+        caminho_excel = self.excel_file.get().strip()
+
+        documentos = []
+        try:
+            pymupdf = _importar_pymupdf()
+
+            # Planilha Matrícula -> CPF
+            try:
+                mapa_cpfs = carregar_cpfs_por_matricula(caminho_excel)
+            except Exception as e:
+                self.log(f"[ERRO] Falha ao carregar a planilha: {e}")
+                return
+            if not mapa_cpfs:
+                self.log(
+                    "[ERRO] Nenhuma matrícula com CPF válido na planilha. "
+                    "Confira se há as colunas MATRÍCULA e CPF (ou A = Matrícula, B = CPF)."
+                )
+                return
+            self.log(f"[INFO] Planilha carregada com {len(mapa_cpfs)} matrícula(s).")
+
+            arquivos_pdf = sorted(f for f in os.listdir(origem) if f.lower().endswith(".pdf"))
+            if not arquivos_pdf:
+                self.log("Nenhum PDF encontrado na pasta de origem.")
+                return
+
+            # 1ª passada: localiza todos os contracheques, para a barra de progresso
+            for arquivo in arquivos_pdf:
+                try:
+                    doc = pymupdf.open(os.path.join(origem, arquivo))
+                    holerites = localizar_holerites_13(doc)
+                except Exception as e:
+                    self.log(f"[ERRO] {arquivo}: não foi possível ler o PDF: {e}")
+                    continue
+                documentos.append((arquivo, doc, holerites))
+                self.log(f"[INFO] {arquivo}: {len(holerites)} contracheque(s) encontrado(s).")
+
+            total = sum(len(h) for _, _, h in documentos)
+            if total == 0:
+                self.log("[ERRO] Nenhum contracheque encontrado nos PDFs.")
+                return
+            self.progress["maximum"] = total
+
+            gerados = 0
+            sem_cpf = 0
+            erros = 0
+            feitos = 0
+
+            # 2ª passada: grava um PDF por contracheque
+            for arquivo, doc, holerites in documentos:
+                for holerite in holerites:
+                    feitos += 1
+                    pagina = holerite["pagina"] + 1
+                    matricula = holerite["matricula"]
+                    nome = holerite["nome"]
+                    mes, ano = holerite["mes"], holerite["ano"]
+                    origem_log = f"{arquivo} pág. {pagina}"
+
+                    try:
+                        if not matricula:
+                            self.log(f"[ERRO] {origem_log}: não foi possível ler a matrícula (CADASTRO).")
+                            erros += 1
+                            continue
+
+                        if mes is None:
+                            self.log(f"[ERRO] {origem_log} ({matricula} {nome}): não foi possível ler o MÊS/ANO.")
+                            erros += 1
+                            continue
+
+                        parcela = PARCELA_POR_MES.get(mes)
+                        if parcela is None:
+                            self.log(
+                                f"[ERRO] {origem_log} ({matricula} {nome}): mês {mes:02d}/{ano} "
+                                f"não corresponde a parcela de 13º (esperado 11 ou 12)."
+                            )
+                            erros += 1
+                            continue
+
+                        cpf = mapa_cpfs.get(normalizar_matricula(matricula))
+
+                        if cpf:
+                            nome_saida = montar_nome_holerite_13(parcela, cpf, ano, mes)
+                            pasta_saida = destino
+                        else:
+                            # Sem CPF: salva à parte para não perder o contracheque
+                            pasta_saida = os.path.join(destino, PASTA_SEM_CPF)
+                            os.makedirs(pasta_saida, exist_ok=True)
+                            nome_saida = limpar_nome_arquivo(
+                                f"{matricula} - {nome} - {parcela} parcela 13º ({ano}-{mes:02d}).PDF"
+                            )
+
+                        caminho_previsto = os.path.join(pasta_saida, nome_saida)
+                        caminho_final = caminho_sem_sobrescrever(caminho_previsto)
+                        if caminho_final != caminho_previsto:
+                            self.log(
+                                f"[AVISO] {nome_saida} já existe; salvo como "
+                                f"{os.path.basename(caminho_final)}. Confira se a matrícula "
+                                f"{matricula} aparece duas vezes ou se a pasta já tinha arquivos."
+                            )
+
+                        salvar_holerite_recortado(doc, holerite, caminho_final)
+
+                        if cpf:
+                            self.log(f"[OK] {matricula} {nome}  ->  {os.path.basename(caminho_final)}")
+                            gerados += 1
+                        else:
+                            self.log(
+                                f"[SEM CPF] {matricula} {nome}: matrícula não está na planilha. "
+                                f"Salvo em {PASTA_SEM_CPF}\\{os.path.basename(caminho_final)}"
+                            )
+                            sem_cpf += 1
+
+                    except Exception as e:
+                        self.log(f"[ERRO] {origem_log} ({matricula} {nome}): {e}")
+                        erros += 1
+                    finally:
+                        self.progress["value"] = feitos
+
+            messagebox.showinfo(
+                "Concluído",
+                f"Processamento finalizado.\n\n"
+                f"Holerites gerados: {gerados}\n"
+                f"Sem CPF na planilha (pasta {PASTA_SEM_CPF}): {sem_cpf}\n"
+                f"Erros: {erros}\n"
+                f"Total de contracheques: {total}"
+            )
+
+        except Exception as e:
+            self.log(f"[ERRO] {e}")
+        finally:
+            for _, doc, _ in documentos:
+                doc.close()
+            self.btn_processar.config(state="normal")
 
 
 if __name__ == "__main__":
