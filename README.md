@@ -18,13 +18,14 @@ regional, com todos os contracheques) e gera um PDF por colaborador:
 
 ```
 Holerite 1 parcela 13º.12345678900(2026-11).PDF
-Holerite 2 parcela 13º.12345678900(2026-12).PDF
+Holerite 2 parcela 13º.12345678900(2026-11).PDF
 ```
 
 - Cada arquivo leva só o contracheque daquele colaborador. A metade da página com o
   contracheque de outra pessoa é apagada do arquivo, não apenas escondida.
 - A parcela vem do MÊS/ANO do contracheque: 11 = 1ª parcela, 12 = 2ª parcela.
   Outros meses dão erro no log.
+- No nome do arquivo o mês é sempre 11, nas duas parcelas (o ano vem do contracheque).
 - O contracheque não traz CPF, então é obrigatório informar uma planilha
   Matrícula → CPF. As colunas são achadas pelo cabeçalho (MATRÍCULA/CADASTRO/CHAPA e CPF);
   sem cabeçalho, usa A = Matrícula e B = CPF.
