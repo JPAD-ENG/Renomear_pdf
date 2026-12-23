@@ -9,7 +9,7 @@ import pdfplumber
 from openpyxl import load_workbook
 
 # Versão do programa: atualize a cada nova entrega do executável
-VERSAO = "2.0.0"
+VERSAO = "2.0.1"
 
 
 def limpar_nome_arquivo(nome: str) -> str:
@@ -330,6 +330,9 @@ def montar_nome_arquivo(documento: str, nome: str, uen: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 PARCELA_POR_MES = {11: 1, 12: 2}
+# Mês usado no nome do arquivo, nas duas parcelas (pedido do usuário).
+# O mês do contracheque continua definindo a parcela.
+MES_NO_NOME_ARQUIVO = 11
 PASTA_SEM_CPF = "SEM_CPF"
 
 
@@ -536,11 +539,14 @@ def salvar_holerite_recortado(doc, holerite: dict, caminho_saida: str):
         novo.close()
 
 
-def montar_nome_holerite_13(parcela: int, cpf: str, ano: int, mes: int) -> str:
+def montar_nome_holerite_13(parcela: int, cpf: str, ano: int) -> str:
     """
     Holerite 1 parcela 13º.12345678900(2026-11).PDF
+    Holerite 2 parcela 13º.12345678900(2026-11).PDF
+
+    O mês do nome é sempre MES_NO_NOME_ARQUIVO, nas duas parcelas.
     """
-    return f"Holerite {parcela} parcela 13º.{cpf}({ano}-{mes:02d}).PDF"
+    return f"Holerite {parcela} parcela 13º.{cpf}({ano}-{MES_NO_NOME_ARQUIVO:02d}).PDF"
 
 
 def caminho_sem_sobrescrever(caminho: str) -> str:
@@ -690,8 +696,9 @@ class AppRenomeadorPDF:
             self.subtitulo.config(text=(
                 "Selecione a pasta com os PDFs de 13º baixados do sistema (um por regional) "
                 "e a pasta de destino. Cada contracheque vira um PDF próprio, só com os dados "
-                "daquele colaborador, chamado 'Holerite 1 parcela 13º.CPF(ANO-MÊS).PDF'. "
-                "A parcela sai do mês do contracheque (11 = 1ª, 12 = 2ª). "
+                "daquele colaborador, chamado 'Holerite 1 parcela 13º.CPF(ANO-11).PDF'. "
+                "A parcela sai do mês do contracheque (11 = 1ª, 12 = 2ª); "
+                "no nome do arquivo o mês é sempre 11. "
                 "O CPF é buscado pela matrícula (CADASTRO) na planilha, que é obrigatória."
             ))
             self.excel_frame.config(
@@ -969,14 +976,15 @@ class AppRenomeadorPDF:
                         cpf = mapa_cpfs.get(normalizar_matricula(matricula))
 
                         if cpf:
-                            nome_saida = montar_nome_holerite_13(parcela, cpf, ano, mes)
+                            nome_saida = montar_nome_holerite_13(parcela, cpf, ano)
                             pasta_saida = destino
                         else:
                             # Sem CPF: salva à parte para não perder o contracheque
                             pasta_saida = os.path.join(destino, PASTA_SEM_CPF)
                             os.makedirs(pasta_saida, exist_ok=True)
                             nome_saida = limpar_nome_arquivo(
-                                f"{matricula} - {nome} - {parcela} parcela 13º ({ano}-{mes:02d}).PDF"
+                                f"{matricula} - {nome} - {parcela} parcela 13º "
+                                f"({ano}-{MES_NO_NOME_ARQUIVO:02d}).PDF"
                             )
 
                         caminho_previsto = os.path.join(pasta_saida, nome_saida)
