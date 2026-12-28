@@ -9,7 +9,7 @@ import pdfplumber
 from openpyxl import load_workbook
 
 # Versão do programa: atualize a cada nova entrega do executável
-VERSAO = "2.0.1"
+VERSAO = "2.0.2"
 
 
 def limpar_nome_arquivo(nome: str) -> str:
@@ -326,12 +326,12 @@ def montar_nome_arquivo(documento: str, nome: str, uen: str = "") -> str:
 # contracheque vira um PDF próprio chamado:
 #   Holerite [parcela] parcela 13º.[CPF]([ANO]-[MÊS]).PDF
 # O contracheque não traz CPF, então ele vem de uma planilha Matrícula -> CPF.
-# A parcela sai do mês do contracheque: 11 = 1ª parcela, 12 = 2ª parcela.
+# A parcela é escolhida na tela por quem opera a ferramenta: o mês do PDF não
+# é conferido (o sistema de folha pode usar 11, 12, 13...). Do MÊS/ANO do
+# contracheque só se aproveita o ano.
 # ---------------------------------------------------------------------------
 
-PARCELA_POR_MES = {11: 1, 12: 2}
 # Mês usado no nome do arquivo, nas duas parcelas (pedido do usuário).
-# O mês do contracheque continua definindo a parcela.
 MES_NO_NOME_ARQUIVO = 11
 PASTA_SEM_CPF = "SEM_CPF"
 
@@ -575,6 +575,8 @@ class AppRenomeadorPDF:
         self.prefixo = tk.StringVar(value="")
         # "renomear" = fluxo original; "13" = separar holerites de 13º
         self.modo = tk.StringVar(value="renomear")
+        # Parcela do 13º (1 ou 2), escolhida por quem opera a ferramenta
+        self.parcela = tk.IntVar(value=1)
 
         self.criar_interface()
         self.atualizar_modo()
@@ -648,13 +650,22 @@ class AppRenomeadorPDF:
         )
         ttk.Button(self.excel_frame, text="Selecionar", command=self.selecionar_xlsx).pack(side="left")
 
-        # Campo para prefixo opcional (só no modo original)
+        # Opções: prefixo (só no modo original) e parcela (só no modo 13º)
         prefixo_frame = ttk.LabelFrame(frame, text="Opções", padding=10)
         prefixo_frame.pack(fill="x", pady=5)
 
         ttk.Label(prefixo_frame, text="Prefixo opcional no nome do arquivo:").pack(side="left", padx=(0, 10))
         self.prefixo_entry = ttk.Entry(prefixo_frame, textvariable=self.prefixo, width=30)
         self.prefixo_entry.pack(side="left")
+
+        self.parcela_radios = [
+            ttk.Radiobutton(prefixo_frame, text="2ª", variable=self.parcela, value=2),
+            ttk.Radiobutton(prefixo_frame, text="1ª", variable=self.parcela, value=1),
+        ]
+        for radio in self.parcela_radios:
+            radio.pack(side="right", padx=(10, 0))
+        self.parcela_label = ttk.Label(prefixo_frame, text="Parcela do 13º:")
+        self.parcela_label.pack(side="right")
 
         # Botões de ação
         botoes = ttk.Frame(frame)
@@ -696,15 +707,15 @@ class AppRenomeadorPDF:
             self.subtitulo.config(text=(
                 "Selecione a pasta com os PDFs de 13º baixados do sistema (um por regional) "
                 "e a pasta de destino. Cada contracheque vira um PDF próprio, só com os dados "
-                "daquele colaborador, chamado 'Holerite 1 parcela 13º.CPF(ANO-11).PDF'. "
-                "A parcela sai do mês do contracheque (11 = 1ª, 12 = 2ª); "
-                "no nome do arquivo o mês é sempre 11. "
+                "daquele colaborador, chamado 'Holerite N parcela 13º.CPF(ANO-11).PDF'. "
+                "Escolha a parcela em Opções; no nome do arquivo o mês é sempre 11. "
                 "O CPF é buscado pela matrícula (CADASTRO) na planilha, que é obrigatória."
             ))
             self.excel_frame.config(
                 text="Planilha Matrícula → CPF (obrigatória; colunas MATRÍCULA e CPF, ou A e B)"
             )
             self.prefixo_entry.config(state="disabled")
+            estado_parcela = "normal"
         else:
             self.subtitulo.config(text=(
                 "Selecione a pasta de origem e a pasta de destino. "
@@ -714,6 +725,11 @@ class AppRenomeadorPDF:
             ))
             self.excel_frame.config(text="Arquivo Excel (opcional para UEN)")
             self.prefixo_entry.config(state="normal")
+            estado_parcela = "disabled"
+
+        self.parcela_label.config(state=estado_parcela)
+        for radio in self.parcela_radios:
+            radio.config(state=estado_parcela)
 
     def selecionar_origem(self):
         # Abre seletor de diretório para pasta de origem
@@ -897,6 +913,7 @@ class AppRenomeadorPDF:
         origem = self.input_folder.get().strip()
         destino = self.output_folder.get().strip()
         caminho_excel = self.excel_file.get().strip()
+        parcela = self.parcela.get()
 
         documentos = []
         try:
@@ -915,6 +932,7 @@ class AppRenomeadorPDF:
                 )
                 return
             self.log(f"[INFO] Planilha carregada com {len(mapa_cpfs)} matrícula(s).")
+            self.log(f"[INFO] Parcela escolhida: {parcela}ª parcela do 13º.")
 
             arquivos_pdf = sorted(f for f in os.listdir(origem) if f.lower().endswith(".pdf"))
             if not arquivos_pdf:
@@ -930,7 +948,12 @@ class AppRenomeadorPDF:
                     self.log(f"[ERRO] {arquivo}: não foi possível ler o PDF: {e}")
                     continue
                 documentos.append((arquivo, doc, holerites))
-                self.log(f"[INFO] {arquivo}: {len(holerites)} contracheque(s) encontrado(s).")
+                # Mostra o MÊS/ANO do PDF só como informação para quem opera
+                meses = sorted({
+                    f"{h['mes']:02d}/{h['ano']}" for h in holerites if h["mes"] is not None
+                })
+                info_mes = f" (MÊS/ANO no PDF: {', '.join(meses)})" if meses else ""
+                self.log(f"[INFO] {arquivo}: {len(holerites)} contracheque(s) encontrado(s){info_mes}.")
 
             total = sum(len(h) for _, _, h in documentos)
             if total == 0:
@@ -950,7 +973,7 @@ class AppRenomeadorPDF:
                     pagina = holerite["pagina"] + 1
                     matricula = holerite["matricula"]
                     nome = holerite["nome"]
-                    mes, ano = holerite["mes"], holerite["ano"]
+                    ano = holerite["ano"]
                     origem_log = f"{arquivo} pág. {pagina}"
 
                     try:
@@ -959,16 +982,11 @@ class AppRenomeadorPDF:
                             erros += 1
                             continue
 
-                        if mes is None:
-                            self.log(f"[ERRO] {origem_log} ({matricula} {nome}): não foi possível ler o MÊS/ANO.")
-                            erros += 1
-                            continue
-
-                        parcela = PARCELA_POR_MES.get(mes)
-                        if parcela is None:
+                        # O ano vai no nome do arquivo; o mês do PDF não é conferido
+                        if ano is None:
                             self.log(
-                                f"[ERRO] {origem_log} ({matricula} {nome}): mês {mes:02d}/{ano} "
-                                f"não corresponde a parcela de 13º (esperado 11 ou 12)."
+                                f"[ERRO] {origem_log} ({matricula} {nome}): "
+                                f"não foi possível ler o ano (campo MÊS/ANO)."
                             )
                             erros += 1
                             continue

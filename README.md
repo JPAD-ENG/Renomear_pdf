@@ -23,8 +23,9 @@ Holerite 2 parcela 13º.12345678900(2026-11).PDF
 
 - Cada arquivo leva só o contracheque daquele colaborador. A metade da página com o
   contracheque de outra pessoa é apagada do arquivo, não apenas escondida.
-- A parcela vem do MÊS/ANO do contracheque: 11 = 1ª parcela, 12 = 2ª parcela.
-  Outros meses dão erro no log.
+- A parcela (1ª ou 2ª) é escolhida na tela, em Opções, por quem opera a ferramenta.
+  O mês do PDF não é conferido: qualquer mês é processado (o log mostra o MÊS/ANO
+  encontrado em cada PDF, só como informação).
 - No nome do arquivo o mês é sempre 11, nas duas parcelas (o ano vem do contracheque).
 - O contracheque não traz CPF, então é obrigatório informar uma planilha
   Matrícula → CPF. As colunas são achadas pelo cabeçalho (MATRÍCULA/CADASTRO/CHAPA e CPF);
